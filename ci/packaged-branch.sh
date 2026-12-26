@@ -1,17 +1,24 @@
 #!/bin/bash
-# Commits the files that `cargo package` packs of HEAD to the local branch `packaged`.
+# Commits the files that `cargo package` packs of HEAD on top of the public branch `packaged`.
+#
+#     ci/packaged-branch.sh <address of the public repository>
 #
 # A Git dependency on any other branch makes Cargo fetch OpenSSL with its whole history and with the
 # submodules it has for its tests, although the published crate contains none of that. A Git
 # dependency on `packaged` gets what the published crate would have.
 #
+# Whoever depends on a commit of `packaged` needs it for as long as they build that version. So a
+# new one follows the public branch, whatever this clone has under that name, and gets a tag, which
+# still names it if the branch is ever lost. The script writes both here and pushes nothing.
+#
 # Every file is the one of HEAD or of OpenSSL's release, and only files are missing. The script
 # checks that at the end. Anybody can do it again. Both of these print nothing:
 #
 #     git fetch --depth 1 https://github.com/openssl/openssl refs/tags/openssl-<version>
-#     git diff --diff-filter=d FETCH_HEAD packaged:openssl
-#     git diff --diff-filter=d <the commit that the message names> packaged -- ':!openssl'
+#     git diff --diff-filter=d FETCH_HEAD packaged-<version>:openssl
+#     git diff --diff-filter=d <the commit that the message names> packaged-<version> -- ':!openssl'
 set -euo pipefail
+repository=${1:?Give the address of the public repository}
 cd "$(dirname "$0")/.."
 
 if [ -n "$(git status --porcelain)" ]; then
@@ -20,6 +27,18 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 
 crate=$(sed -nE 's/^version = "(.*)"$/\1/p' Cargo.toml | head -1)
+name="packaged-${crate%%+*}"
+if ! named=$(git ls-remote "$repository" "refs/tags/$name") ||
+    ! git fetch --quiet --no-tags --no-recurse-submodules "$repository" refs/heads/packaged; then
+    echo "The branch packaged of $repository cannot be read, and the new commit has to follow it." >&2
+    exit 1
+fi
+parent=$(git rev-parse FETCH_HEAD)
+if [ -n "$named" ]; then
+    echo "$repository has a tag $name already. Raise the version in Cargo.toml first." >&2
+    exit 1
+fi
+
 tag="openssl-${crate#*+}"
 released=$(git ls-remote https://github.com/openssl/openssl "refs/tags/$tag^{}" | cut -f1)
 if [ "$(git -C openssl rev-parse HEAD)" != "${released:?has no release $tag}" ]; then
@@ -53,8 +72,13 @@ fi
 
 options=(-m "Package openssl-src $crate")
 options+=(-m "The files that \`cargo package\` packs of commit $(git rev-parse HEAD), with OpenSSL from its tag $tag, which is commit $released.")
-if parent=$(git rev-parse --verify --quiet refs/heads/packaged); then options+=(-p "$parent"); fi
+options+=(-p "$parent")
 if [ "$(git config --bool commit.gpgsign)" = true ]; then options+=(-S); fi
 commit=$(git commit-tree "$tree" "${options[@]}")
 git update-ref refs/heads/packaged "$commit"
-echo "packaged is $commit, with $(wc -l <"$work/list" | tr -d ' ') files."
+git update-ref "refs/tags/$name" "$commit"
+echo "packaged and $name are $commit, with $(wc -l <"$work/list" | tr -d ' ') files."
+echo "Push one after the other, and look whether both are there:"
+echo "    git push $repository refs/heads/packaged"
+echo "    git push $repository refs/tags/$name"
+echo "    git ls-remote $repository refs/heads/packaged refs/tags/$name"
